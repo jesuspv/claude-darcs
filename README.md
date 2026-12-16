@@ -1,0 +1,57 @@
+# claude-darcs - Darcs Support for Claude Code
+
+A Claude Code mod that teaches Claude Code darcs. With it, `/diff` opens its
+panel in a darcs repository and lists the unrecorded changes, file by file with
+their hunks, as it does for git:
+
+```
+darcs whatsnew --summary --look-for-adds     the files: modified, added, removed, moved, untracked
+darcs whatsnew                               lines added and removed, binaries
+darcs show contents FILE | diff -U3 - FILE   each file's hunks
+```
+
+Claude Code is also told the repository is darcs: it drops its git status block
+and its git commit steps there.
+
+## How it works
+
+The mod answers two Claude Code events:
+
+- `vcs.detect`: a folder inside a darcs repository is a `darcs` working copy,
+  its root from `darcs show repo` and its weak hash as the revision, so the
+  panel refreshes after a record, unrecord or pull. A copy nested deeper, such
+  as a git checkout inside the darcs repository, keeps the folder.
+- `vcs.diff`: the changes against the recorded state, from the commands above.
+  `darcs diff` is not used: it goes through the user's diff command.
+
+The panel's "branch" comparison base is not offered: darcs has no mainline
+branch.
+
+## Installation
+
+At the prompt of a Claude Code terminal session:
+
+```
+/plugin install darcs --marketplace jesuspv/claude-darcs
+```
+
+Answer `y` to add the marketplace, then pick a scope. From a shell:
+
+```
+claude plugin install darcs --marketplace jesuspv/claude-darcs
+```
+
+To run it from a clone instead:
+
+```
+claude --plugin-dir path/to/claude-darcs
+```
+
+Confirm you have `bash`, `darcs` (tested with 2.18) and `diffutils` installed.
+
+## Development
+
+```
+claude plugin validate .
+claude plugin test .
+```

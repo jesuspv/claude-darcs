@@ -1,0 +1,9 @@
+{
+  "name": "darcs",
+  "version": "0.1.0",
+  "description": "darcs as a version-control system for Claude Code: answers vcs.detect and vcs.diff so /diff shows a darcs repository's unrecorded changes.",
+  "author": {
+    "name": "Jesús Pardillo"
+  },
+  "license": "MIT"
+}

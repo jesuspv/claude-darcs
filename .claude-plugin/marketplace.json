@@ -1,0 +1,13 @@
+{
+  "name": "claude-darcs",
+  "description": "darcs support for Claude Code: /diff in darcs repositories.",
+  "owner": {
+    "name": "Jesús Pardillo"
+  },
+  "plugins": [
+    {
+      "name": "darcs",
+      "source": "./"
+    }
+  ]
+}
