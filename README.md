@@ -17,10 +17,12 @@ and its git commit steps there.
 
 The mod answers two Claude Code events:
 
-- `vcs.detect`: a folder inside a darcs repository is a `darcs` working copy,
-  its root from `darcs show repo` and its weak hash as the revision, so the
-  panel refreshes after a record, unrecord or pull. A copy nested deeper, such
-  as a git checkout inside the darcs repository, keeps the folder.
+- `vcs.detect`: a folder inside a darcs repository is a `darcs` working copy.
+  Its root is the nearest folder up with a `_darcs`, and its revision the date
+  and size of `_darcs/hashed_inventory`, so the panel refreshes after a record,
+  unrecord or pull. Neither runs darcs, as the panel asks every few seconds. A
+  copy nested deeper, such as a git checkout inside the darcs repository, keeps
+  the folder.
 - `vcs.diff`: the changes against the recorded state, from the commands above.
   `darcs diff` is not used: it goes through the user's diff command.
 
