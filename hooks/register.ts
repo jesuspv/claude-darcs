@@ -1,16 +1,13 @@
 import type {
   EngineInterface,
   Register,
-  VcsChange,
   VcsDiffFile,
-  VcsStatusResult,
 } from 'claude-code'
 
 import {
   copiesOf,
   holdingsOf,
   isolate,
-  linksOf,
   originOf,
   release,
 } from './copies'
@@ -22,19 +19,13 @@ import {
   realPathOf,
   rootOf,
   TIMEOUT_MS,
+  whatsnew,
 } from './repository'
+import { unrecordedOf } from './status'
 import { changesOf, countsOf, DIFF_SCRIPT, hunksOf } from './whatsnew'
 
 // darcs show contents processes at once, on a small machine
 const DIFF_JOBS = 4
-
-const STATES = {
-  A: 'added',
-  M: 'modified',
-  R: 'deleted',
-  a: 'untracked',
-  move: 'modified',
-} as const
 
 async function mapLimited<T, R>(
   items: readonly T[],
@@ -57,64 +48,6 @@ async function mapLimited<T, R>(
   return out
 }
 
-/**
- * What a working copy holds. Before one is removed (`isRemoval`), anything not
- * understood makes it unknown, which keeps it.
- */
-async function statusOf(
-  $: EngineInterface,
-  root: string,
-  isRemoval: boolean,
-): Promise<VcsStatusResult> {
-  try {
-    const summary = await $.process.run(
-      ['darcs', 'whatsnew', '--summary', '--look-for-adds'],
-      { cwd: root, env: ENV, timeoutMs: TIMEOUT_MS },
-    )
-
-    // exit 1 is "No changes!"
-    if (summary.exitCode > 1) {
-      return { unknown: `darcs failed: ${summary.stderr.trim()}` }
-    }
-
-    if (summary.isStdoutTruncated) {
-      return { unknown: 'too many darcs changes to list' }
-    }
-
-    const changes = changesOf(summary.stdout).flatMap((change): VcsChange[] =>
-      change.renamedFrom === null
-        ? [{ path: change.path, state: STATES[change.kind] }]
-        : [
-            { path: change.renamedFrom, state: 'deleted' },
-            // removed from a folder that moved: under no name now
-            ...(change.kind === 'R'
-              ? []
-              : [{ path: change.path, state: 'added' } as const]),
-          ],
-    )
-
-    if (!isRemoval) {
-      return { changes, unpublished: 0 }
-    }
-
-    // such as a changed preference, or folders alone
-    if (summary.exitCode === 0 && changes.length === 0) {
-      return { unknown: 'darcs has changes other than to files' }
-    }
-
-    const origin = await originOf($, root)
-
-    return origin
-      ? {
-          changes: [...changes, ...(await linksOf($, root))],
-          ...(await holdingsOf($, root, origin)),
-        }
-      : { unknown: `${root} is not a copy this mod made` }
-  } catch (error) {
-    return { unknown: `darcs did not answer: ${messageOf(error)}` }
-  }
-}
-
 export const register: Register = on => {
   on('vcs.detect', async ($, e, next) => {
     const [below, root] = await Promise.all([next(e), rootOf($, e.path)])
@@ -135,15 +68,16 @@ export const register: Register = on => {
       }
     }
 
-    // rewritten on every record, unrecord or pull: the pane's poll key
-    const inventory = await $.fs
-      .stat(`${root}/_darcs/hashed_inventory`)
-      .catch(() => null)
+    const [inventory, origin] = await Promise.all([
+      // rewritten on every record, unrecord or pull: the pane's poll key
+      $.fs.stat(`${root}/_darcs/hashed_inventory`).catch(() => null),
+      originOf($, root),
+    ])
 
     return {
       vcs: 'darcs',
       root,
-      mainRoot: (await originOf($, root))?.main ?? root,
+      mainRoot: origin?.main ?? root,
       revision: inventory ? `${inventory.mtimeMs}-${inventory.size}` : null,
       branch: null,
       defaultBranch: null,
@@ -170,38 +104,22 @@ export const register: Register = on => {
     const asked = e.paths?.some(path => path === '' || path === '.')
       ? []
       : ['--', ...(e.paths ?? [])]
-    const run = (argv: string[]) =>
-      $.process.run(argv, { cwd: root, env: ENV, timeoutMs: TIMEOUT_MS })
 
     try {
-      // exit 1 is "No changes!"; untracked files only on a whole-copy ask
+      // untracked files only on a whole-copy ask
       const [summary, full] = await Promise.all([
-        run([
-          'darcs',
-          'whatsnew',
+        whatsnew($, root, [
           '--summary',
           e.paths ? '--no-look-for-adds' : '--look-for-adds',
           ...asked,
         ]),
-        run([
-          'darcs',
-          'whatsnew',
+        whatsnew($, root, [
           '--no-summary',
           '--no-unified',
           '--no-look-for-adds',
           ...asked,
         ]),
       ])
-      const failed = [summary, full].find(one => one.exitCode > 1)
-
-      if (failed) {
-        return { unknown: `darcs failed: ${failed.stderr.trim()}` }
-      }
-
-      if (summary.isStdoutTruncated || full.isStdoutTruncated) {
-        return { unknown: 'too many darcs changes to list' }
-      }
-
       const counts = countsOf(full.stdout)
       const changes = (
         await Promise.all(
@@ -232,14 +150,17 @@ export const register: Register = on => {
             return file
           }
 
-          const diffed = await run([
-            'bash',
-            '-c',
-            DIFF_SCRIPT,
-            'diff',
-            change.kind === 'A' ? '' : (change.renamedFrom ?? change.path),
-            change.kind === 'R' ? '' : change.path,
-          ])
+          const diffed = await $.process.run(
+            [
+              'bash',
+              '-c',
+              DIFF_SCRIPT,
+              'diff',
+              change.kind === 'A' ? '' : (change.renamedFrom ?? change.path),
+              change.kind === 'R' ? '' : change.path,
+            ],
+            { cwd: root, env: ENV, timeoutMs: TIMEOUT_MS },
+          )
 
           // a diff cut at 4 MiB would show as whole: give none instead
           return diffed.exitCode === 0 && !diffed.isStdoutTruncated
@@ -250,9 +171,7 @@ export const register: Register = on => {
 
       return { base: 'recorded', files }
     } catch (error) {
-      return {
-        unknown: `darcs did not answer: ${messageOf(error)}`,
-      }
+      return { unknown: messageOf(error) }
     }
   })
 
@@ -264,11 +183,22 @@ export const register: Register = on => {
       return { unknown: `no darcs repository at ${e.path}` }
     }
 
-    if (e.name !== undefined && (await originOf($, root))?.name !== e.name) {
-      return { unknown: `${root} is not the copy ${e.name}` }
-    }
+    try {
+      if (e.name === undefined) {
+        const { changes } = await unrecordedOf($, root)
 
-    return statusOf($, root, e.name !== undefined)
+        // not counted: nothing removes a copy on an ask without a name
+        return { changes, unpublished: 0 }
+      }
+
+      const origin = await originOf($, root)
+
+      return origin?.name === e.name
+        ? await holdingsOf($, root, origin)
+        : { unknown: `${root} is not the copy ${e.name}` }
+    } catch (error) {
+      return { unknown: messageOf(error) }
+    }
   })
 
   on('vcs.isolate', async ($, e, next) => {
@@ -277,9 +207,7 @@ export const register: Register = on => {
     return copy?.vcs === 'darcs' ? isolate($, e, copy) : next(e)
   })
 
-  on('vcs.release', { vcs: 'darcs' }, ($, e) =>
-    release($, e, root => statusOf($, root, true)),
-  )
+  on('vcs.release', { vcs: 'darcs' }, ($, e) => release($, e))
 
   on('vcs.list', async ($, e, next) => {
     const [below, copy] = await Promise.all([

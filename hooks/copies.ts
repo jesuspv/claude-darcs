@@ -10,11 +10,11 @@ import type {
   VcsListedCopy,
   VcsReleaseInput,
   VcsReleaseResult,
-  VcsStatusResult,
   VcsWorkingCopy,
 } from 'claude-code'
 
-import { ENV, kindOf, messageOf, realPathOf, TIMEOUT_MS } from './repository'
+import { kindOf, messageOf, realPathOf, run, runOk } from './repository'
+import { unrecordedOf } from './status'
 
 const LONG_TIMEOUT_MS = 600_000
 
@@ -35,36 +35,6 @@ export type Origin = {
   main: string
   // darcs' weak hash as it was made
   revision: string
-}
-
-async function run(
-  $: EngineInterface,
-  cwd: string,
-  argv: string[],
-  timeoutMs = TIMEOUT_MS,
-) {
-  const ran = await $.process.run(argv, { cwd, env: ENV, timeoutMs })
-
-  if (ran.isStdoutTruncated) {
-    throw new Error(`${argv.join(' ')}: too much output`)
-  }
-
-  return ran
-}
-
-async function runOk(
-  $: EngineInterface,
-  cwd: string,
-  argv: string[],
-  timeoutMs = TIMEOUT_MS,
-): Promise<string> {
-  const ran = await run($, cwd, argv, timeoutMs)
-
-  if (ran.exitCode !== 0) {
-    throw new Error(`${argv.join(' ')}: ${ran.stderr.trim()}`)
-  }
-
-  return ran.stdout
 }
 
 /** Where a copy came from; null for a repository this mod did not make. */
@@ -121,14 +91,15 @@ async function unpublishedOf(
   root: string,
   from: string,
 ): Promise<number> {
-  const listed = await runOk($, root, ['darcs', 'push', '--dry-run', from])
+  const [listed, rebase] = await Promise.all([
+    runOk($, root, ['darcs', 'push', '--dry-run', from]),
+    run($, root, ['darcs', 'rebase', 'log']),
+  ])
   const count = patchesIn(listed)
 
   if (count === 0 && !listed.includes('No recorded local patches to push')) {
     throw new Error('darcs push --dry-run answered something unknown')
   }
-
-  const rebase = await run($, root, ['darcs', 'rebase', 'log'])
 
   if (rebase.exitCode === 0) {
     return count + patchesIn(rebase.stdout)
@@ -145,7 +116,7 @@ async function unpublishedOf(
  * The symbolic links in a copy, all untracked: darcs neither keeps nor lists
  * them. Those the `boring` preference ignores are left out.
  */
-export async function linksOf(
+async function linksOf(
   $: EngineInterface,
   root: string,
 ): Promise<VcsChange[]> {
@@ -173,73 +144,40 @@ export async function linksOf(
     .map(path => ({ path, state: 'untracked' }))
 }
 
-/** What a copy holds beyond its files' changes; throws where unsure. */
+/** All that removing a copy would lose; throws where unsure. */
 export async function holdingsOf(
   $: EngineInterface,
   root: string,
   origin: Origin,
 ) {
-  return {
-    unpublished: await unpublishedOf($, root, origin.from),
-    revision: await revisionOf($, root),
+  const { changes, isClean } = await unrecordedOf($, root)
+
+  if (!isClean && changes.length === 0) {
+    throw new Error('darcs has changes other than to files')
   }
+
+  const [links, unpublished, revision] = await Promise.all([
+    linksOf($, root),
+    unpublishedOf($, root, origin.from),
+    revisionOf($, root),
+  ])
+
+  return { changes: [...changes, ...links], unpublished, revision }
 }
 
 async function isSame($: EngineInterface, one: string, other: string) {
   return (await realPathOf($, one)) === (await realPathOf($, other))
 }
 
-export async function isolate(
+/** Makes the copy at a path that is free, or leaves nothing there. */
+async function cloneTo(
   $: EngineInterface,
-  e: VcsIsolateInput,
-  copy: VcsWorkingCopy,
-): Promise<VcsIsolateResult> {
-  const from = copy.root
-  const main = copy.mainRoot ?? from
-  let made: string | null = null
-  let lock: string | null = null
+  path: string,
+  source: Omit<Origin, 'revision'>,
+): Promise<string> {
+  const { from } = source
 
   try {
-    if (/^\.+$/.test(e.name)) {
-      throw new Error(`${e.name} is no name for a copy`)
-    }
-
-    const folder = await folderOf($, main)
-    const path = `${folder}/${flat(e.name)}`
-    const known = await originOf($, path)
-
-    if (known?.name === e.name) {
-      // the repositories a+b and a/b share a folder
-      if (!(await isSame($, known.main, main))) {
-        throw new Error(`${path} is a copy of ${known.main}`)
-      }
-
-      return { path, vcs: 'darcs', revision: known.revision }
-    }
-
-    await runOk($, from, ['mkdir', '-p', '--', folder])
-
-    // one session at a time, so that a failure cleans up its own clone alone
-    const claim = `${folder}/${ASIDE}lock${ASIDE}${flat(e.name)}`
-
-    if ((await run($, from, ['mkdir', '--', claim])).exitCode !== 0) {
-      throw new Error(
-        `another session is making it, or one was cut short: then remove ${claim}`,
-      )
-    }
-
-    lock = claim
-
-    const kind = await kindOf($, path)
-
-    if (kind === 'dir') {
-      // rejects unless empty: darcs clone wants no folder there
-      await $.fs.remove(path)
-    } else if (kind !== null) {
-      throw new Error(`${path} exists`)
-    }
-
-    made = path
     await runOk(
       $,
       from,
@@ -264,28 +202,78 @@ export async function isolate(
     }
 
     const revision = await revisionOf($, path)
-    const origin: Origin = { name: e.name, from, main, revision }
+    const origin: Origin = { ...source, revision }
 
     await $.fs.write(`${path}/${MARKER}`, JSON.stringify(origin))
 
-    return { path, vcs: 'darcs', revision }
+    return revision
   } catch (error) {
-    if (made !== null) {
-      await run($, from, ['rm', '-rf', '--', made]).catch(() => null)
+    await run($, from, ['rm', '-rf', '--', path]).catch(() => null)
+
+    throw error
+  }
+}
+
+export async function isolate(
+  $: EngineInterface,
+  { name }: VcsIsolateInput,
+  copy: VcsWorkingCopy,
+): Promise<VcsIsolateResult> {
+  const from = copy.root
+  const main = copy.mainRoot ?? from
+
+  try {
+    if (/^\.+$/.test(name)) {
+      throw new Error(`${name} is no name for a copy`)
     }
 
-    return { deny: `no darcs copy: ${messageOf(error)}` }
-  } finally {
-    if (lock !== null) {
+    const folder = await folderOf($, main)
+    const path = `${folder}/${flat(name)}`
+    const known = await originOf($, path)
+
+    if (known?.name === name) {
+      // the repositories a+b and a/b share a folder
+      if (!(await isSame($, known.main, main))) {
+        throw new Error(`${path} is a copy of ${known.main}`)
+      }
+
+      return { path, vcs: 'darcs', revision: known.revision }
+    }
+
+    // one session at a time, so that a failure cleans up its own clone alone;
+    // the write also makes the folder
+    const lock = `${folder}/${ASIDE}lock${ASIDE}${flat(name)}`
+
+    if (!(await $.fs.write(lock, '', { ifVersion: 0 })).isSet) {
+      throw new Error(
+        `another session is making it, or one was cut short: then remove ${lock}`,
+      )
+    }
+
+    try {
+      const kind = await kindOf($, path)
+
+      if (kind === 'dir') {
+        // rejects unless empty: darcs clone wants no folder there
+        await $.fs.remove(path)
+      } else if (kind !== null) {
+        throw new Error(`${path} exists`)
+      }
+
+      const revision = await cloneTo($, path, { name, from, main })
+
+      return { path, vcs: 'darcs', revision }
+    } finally {
       await $.fs.remove(lock).catch(() => null)
     }
+  } catch (error) {
+    return { deny: `no darcs copy: ${messageOf(error)}` }
   }
 }
 
 export async function release(
   $: EngineInterface,
   e: VcsReleaseInput,
-  statusOf: (root: string) => Promise<VcsStatusResult>,
 ): Promise<VcsReleaseResult> {
   if ((await kindOf($, e.path)) === null) {
     return { isReleased: true }
@@ -296,16 +284,12 @@ export async function release(
     const origin = await originOf($, path)
     const copies = await realPathOf($, await copiesDirOf($))
 
-    if (origin?.name !== e.name || !path.startsWith(`${copies}/`)) {
+    if (!origin || origin.name !== e.name || !path.startsWith(`${copies}/`)) {
       return { kept: `${path} is not a copy this mod made` }
     }
 
     if (!e.isDiscard) {
-      const held = await statusOf(path)
-
-      if (held.unknown !== undefined) {
-        return { kept: held.unknown }
-      }
+      const held = await holdingsOf($, path, origin)
 
       if (held.changes.length > 0 || held.unpublished > 0) {
         return { kept: 'it holds work its origin lacks' }

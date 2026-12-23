@@ -44,3 +44,49 @@ export function realPathOf($: EngineInterface, path: string) {
 
 export const messageOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error)
+
+/** Runs a command to its end, any exit code; throws if its output was cut. */
+export async function run(
+  $: EngineInterface,
+  cwd: string,
+  argv: string[],
+  timeoutMs = TIMEOUT_MS,
+) {
+  const ran = await $.process.run(argv, { cwd, env: ENV, timeoutMs })
+
+  if (ran.isStdoutTruncated) {
+    throw new Error(`${argv.join(' ')}: too much output`)
+  }
+
+  return ran
+}
+
+export async function runOk(
+  $: EngineInterface,
+  cwd: string,
+  argv: string[],
+  timeoutMs = TIMEOUT_MS,
+): Promise<string> {
+  const ran = await run($, cwd, argv, timeoutMs)
+
+  if (ran.exitCode !== 0) {
+    throw new Error(`${argv.join(' ')}: ${ran.stderr.trim()}`)
+  }
+
+  return ran.stdout
+}
+
+export async function whatsnew(
+  $: EngineInterface,
+  root: string,
+  args: string[],
+) {
+  const ran = await run($, root, ['darcs', 'whatsnew', ...args])
+
+  // exit 1 is "No changes!"
+  if (ran.exitCode > 1) {
+    throw new Error(`darcs failed: ${ran.stderr.trim()}`)
+  }
+
+  return ran
+}
