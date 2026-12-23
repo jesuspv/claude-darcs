@@ -83,8 +83,11 @@ export async function whatsnew(
 ) {
   const ran = await run($, root, ['darcs', 'whatsnew', ...args])
 
-  // exit 1 is "No changes!"
-  if (ran.exitCode > 1) {
+  // exit 1 is "No changes!", but also a darcs that was killed
+  if (
+    ran.exitCode !== 0 &&
+    !(ran.exitCode === 1 && ran.stdout.includes('No changes!'))
+  ) {
     throw new Error(`darcs failed: ${ran.stderr.trim()}`)
   }
 

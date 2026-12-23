@@ -112,9 +112,32 @@ async function unpublishedOf(
   return count
 }
 
+/** The patterns of the files darcs ignores in a repository, as it finds them. */
+async function boringOf($: EngineInterface, root: string): Promise<RegExp[]> {
+  const read = (path: string) => $.fs.read(path).catch(() => '')
+  const [prefs, home] = await Promise.all([
+    read(`${root}/_darcs/prefs/prefs`),
+    $.env.get('HOME'),
+  ])
+  // a recorded preference that names a file in the repository instead
+  const named = /^boringfile (.+)$/m.exec(prefs)?.[1]
+  const lists = await Promise.all([
+    read(`${root}/${named ?? '_darcs/prefs/boring'}`),
+    home ? read(`${home}/.darcs/boring`) : '',
+  ])
+
+  return lists.join('\n').split('\n').flatMap(line => {
+    try {
+      return line === '' || line.startsWith('#') ? [] : [new RegExp(line)]
+    } catch {
+      return []
+    }
+  })
+}
+
 /**
  * The symbolic links in a copy, all untracked: darcs neither keeps nor lists
- * them. Those the `boring` preference ignores are left out.
+ * them. Those darcs is told to ignore are left out.
  */
 async function linksOf(
   $: EngineInterface,
@@ -127,14 +150,7 @@ async function linksOf(
     return []
   }
 
-  const boring = await $.fs.read(`${root}/_darcs/prefs/boring`).catch(() => '')
-  const ignored = boring.split('\n').flatMap(line => {
-    try {
-      return line === '' || line.startsWith('#') ? [] : [new RegExp(line)]
-    } catch {
-      return []
-    }
-  })
+  const ignored = await boringOf($, root)
 
   return found
     .split('\n')
@@ -192,6 +208,8 @@ async function cloneTo(
       ],
       LONG_TIMEOUT_MS,
     )
+    // a conflict left unresolved in the original is marked in the clone's files
+    await runOk($, path, ['darcs', 'revert', '--all'], LONG_TIMEOUT_MS)
 
     for (const pref of PREFS) {
       const file = `_darcs/prefs/${pref}`

@@ -46,7 +46,8 @@ branch.
 
 A copy is a `darcs clone` in `~/.local/state/claude-darcs/<repository>/<name>`; its
 patch files are hard links, so it is quick and small. It starts from the
-recorded patches: unrecorded changes stay behind. The repository's `boring`,
+recorded patches: unrecorded changes stay behind, and so do the marks of a
+conflict not yet resolved. The repository's `boring`,
 `binaries`, `author` and `defaultrepo` preferences go with it, but not
 `defaults`, whose hooks are meant for the original. Scripts that start with `#!`
 are made executable, as darcs does not record permissions.

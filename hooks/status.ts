@@ -11,9 +11,12 @@ const STATES = {
   move: 'modified',
 } as const
 
+const UNTRACKED_FOLDER = /^a!? \.\/.+\/$/
+
 /**
  * The unrecorded changes, untracked files included. `isClean` is darcs' own
- * word: it also has changes that are not to files, such as to a preference.
+ * word, as it also has changes that are not to files, such as to a preference;
+ * untracked folders alone, empty or with ignored files, are clean too.
  */
 export async function unrecordedOf($: EngineInterface, root: string) {
   const summary = await whatsnew($, root, ['--summary', '--look-for-adds'])
@@ -29,5 +32,12 @@ export async function unrecordedOf($: EngineInterface, root: string) {
         ],
   )
 
-  return { changes, isClean: summary.exitCode === 1 }
+  const lines = summary.stdout.split('\n').filter(Boolean)
+
+  return {
+    changes,
+    isClean:
+      summary.exitCode === 1 ||
+      (lines.length > 0 && lines.every(line => UNTRACKED_FOLDER.test(line))),
+  }
 }

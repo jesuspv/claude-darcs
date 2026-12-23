@@ -290,6 +290,15 @@ describe('register', () => {
     ).toContain('darcs failed')
   })
 
+  test('status is unknown when darcs was killed', async ($, on) => {
+    on('fs.stat', statRepo)
+    on('process.run', () => ok('', 1))
+
+    expect(
+      (await $.vcs.status({ path: '/r', vcs: 'darcs' })).unknown,
+    ).toContain('darcs failed')
+  })
+
   // a copy of /r as this mod makes it, in a file system of names alone
   const COPY = '/h/.local/state/claude-darcs/r/try+one'
   const MARKER = `${COPY}/_darcs/prefs/claude-copy.json`
@@ -404,6 +413,7 @@ describe('register', () => {
     expect(files.get(`${COPY}/_darcs/prefs/boring`)).toBe('mine')
     expect(await $.vcs.isolate(ASK)).toEqual(made)
     expect(ran.filter(argv => argv[1] === 'clone').length).toBe(1)
+    expect(ran.filter(argv => argv[1] === 'revert').length).toBe(1)
     expect(await $.vcs.detect({ path: COPY })).toMatchObject({
       root: COPY,
       mainRoot: '/r',
@@ -465,6 +475,25 @@ describe('register', () => {
     ).toEqual([{ path: 'link', state: 'untracked' }])
   })
 
+  test('links are ignored by the boringfile and the global list', async ($, on) => {
+    const { files } = worldOf(on, true, { find: ok('./link\n./nm/x\n./out/y\n') })
+    files.set(`${COPY}/_darcs/prefs/boring`, 'link')
+    files.set(`${COPY}/_darcs/prefs/prefs`, 'test make\nboringfile .boring\n')
+    files.set(`${COPY}/.boring`, '^nm/\n')
+    files.set('/h/.darcs/boring', '^out/\n')
+
+    expect(
+      (await $.vcs.status({ path: COPY, name: 'try/one', vcs: 'darcs' }))
+        .changes,
+    ).toEqual([{ path: 'link', state: 'untracked' }])
+  })
+
+  test('a copy with new folders of ignored files alone is removed', async ($, on) => {
+    worldOf(on, true, { 'darcs whatsnew': ok('a ./out/\na ./out/deep/\n') })
+
+    expect(await $.vcs.release(DROP)).toEqual({ isReleased: true })
+  })
+
   test('a clean copy is removed', async ($, on) => {
     const { files } = worldOf(on, true)
 
@@ -480,6 +509,8 @@ describe('register', () => {
     'a changed preference': {
       'darcs whatsnew': ok("Changing value of test from '' to './s.sh'\n"),
     },
+    'a darcs that was killed': { 'darcs whatsnew': ok('', 1) },
+    'a new folder added': { 'darcs whatsnew': ok('A ./dir/\n') },
     'a new link': { find: ok('./link\n') },
     'an untracked file': { 'darcs whatsnew': ok('a ./new.txt\n') },
     'a patch the original lacks': {
