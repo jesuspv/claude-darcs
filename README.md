@@ -56,6 +56,9 @@ or untracked files or links, no patch the original lacks, none suspended by `dar
 rebase`. If darcs cannot tell, the copy stays. Files darcs is told to ignore do
 not count, as with git.
 
+Leaving a `--worktree` session does the same, except that Claude Code asks whether
+to keep or remove a copy that holds work.
+
 To bring the work of a copy back, from the original:
 
 ```
