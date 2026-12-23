@@ -1,5 +1,11 @@
-import type { EngineInterface, Register, VcsDiffFile } from 'claude-code'
+import type {
+  EngineInterface,
+  Register,
+  VcsChange,
+  VcsDiffFile,
+} from 'claude-code'
 
+import { INSTRUCTIONS } from './instructions'
 import { changesOf, countsOf, DIFF_SCRIPT, hunksOf } from './whatsnew'
 
 const TIMEOUT_MS = 60_000
@@ -9,6 +15,14 @@ const DIFF_JOBS = 4
 
 // diff's own messages in English, whatever the person's locale
 const ENV = { LC_ALL: 'C' }
+
+const STATES = {
+  A: 'added',
+  M: 'modified',
+  R: 'deleted',
+  a: 'untracked',
+  move: 'modified',
+} as const
 
 const kindOf = ($: EngineInterface, path: string) =>
   $.fs.stat(path).then(
@@ -199,5 +213,68 @@ export const register: Register = on => {
         unknown: `darcs did not answer: ${error instanceof Error ? error.message : String(error)}`,
       }
     }
+  })
+
+  // the model's list of changes as a conversation starts
+  on('vcs.status', { vcs: 'darcs' }, async ($, e, next) => {
+    // a named copy is one made by vcs.isolate, which this mod does not answer
+    if (e.name !== undefined) {
+      return next(e)
+    }
+
+    const root = await rootOf($, e.path)
+
+    if (root === null) {
+      return { unknown: `no darcs repository at ${e.path}` }
+    }
+
+    try {
+      const summary = await $.process.run(
+        ['darcs', 'whatsnew', '--summary', '--look-for-adds'],
+        { cwd: root, env: ENV, timeoutMs: TIMEOUT_MS },
+      )
+
+      // exit 1 is "No changes!"
+      if (summary.exitCode > 1) {
+        return { unknown: `darcs failed: ${summary.stderr.trim()}` }
+      }
+
+      if (summary.isStdoutTruncated) {
+        return { unknown: 'too many darcs changes to list' }
+      }
+
+      return {
+        changes: changesOf(summary.stdout).flatMap((change): VcsChange[] =>
+          change.renamedFrom === null
+            ? [{ path: change.path, state: STATES[change.kind] }]
+            : [
+                { path: change.renamedFrom, state: 'deleted' },
+                // removed from a folder that moved: under no name now
+                ...(change.kind === 'R'
+                  ? []
+                  : [{ path: change.path, state: 'added' } as const]),
+              ],
+        ),
+        // shortcut: not counted, as nothing removes this copy; once vcs.isolate
+        // makes copies, count the patches the repository they came from lacks
+        unpublished: 0,
+      }
+    } catch (error) {
+      return {
+        unknown: `darcs did not answer: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+  })
+
+  on('tool.describe', { tool: 'Bash' }, async ($, e, next) => {
+    const described = await next(e)
+    const copy = await $.vcs.detect({ path: '.' })
+
+    return copy?.vcs === 'darcs'
+      ? {
+          ...described,
+          description: `${described.description}\n\n${INSTRUCTIONS}`,
+        }
+      : described
   })
 }

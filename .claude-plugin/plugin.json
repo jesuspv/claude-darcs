@@ -1,7 +1,7 @@
 {
   "name": "darcs",
-  "version": "0.1.0",
-  "description": "darcs as a version-control system for Claude Code: answers vcs.detect and vcs.diff so /diff shows a darcs repository's unrecorded changes.",
+  "version": "0.2.0",
+  "description": "darcs as a version-control system for Claude Code: /diff shows a darcs repository's unrecorded changes, and Claude starts out knowing them and how to use darcs.",
   "author": {
     "name": "Jesús Pardillo"
   },

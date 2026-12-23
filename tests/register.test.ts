@@ -238,6 +238,81 @@ describe('register', () => {
     ])
   })
 
+  test('status lists the unrecorded changes, a move as both names', async ($, on) => {
+    on('fs.stat', statRepo)
+    on('process.run', (_, e) => {
+      expect(e.argv).toContain('--look-for-adds')
+
+      return ok(SUMMARY)
+    })
+
+    const answer = await $.vcs.status({ path: '/r/sub', vcs: 'darcs' })
+
+    expect(answer.changes?.map(c => [c.path, c.state])).toEqual([
+      ['added.txt', 'added'],
+      ['bin.dat', 'modified'],
+      ['d x/sp ace.txt', 'modified'],
+      ['dir/u.txt', 'untracked'],
+      ['f.txt', 'modified'],
+      ['gone.txt', 'deleted'],
+      ['old.txt', 'deleted'],
+      ['new.txt', 'added'],
+      ['untracked.txt', 'untracked'],
+    ])
+  })
+
+  test('status in a moved folder: what was removed or added there', async ($, on) => {
+    on('fs.stat', statRepo)
+    on('process.run', () => ok(' ./a -> ./b\nA ./b/q\nR ./b/x\n'))
+
+    const answer = await $.vcs.status({ path: '/r', vcs: 'darcs' })
+
+    expect(answer.changes?.map(c => [c.path, c.state])).toEqual([
+      ['a', 'deleted'],
+      ['b', 'added'],
+      ['b/q', 'added'],
+      ['a/x', 'deleted'],
+    ])
+  })
+
+  test('status is empty with no changes, unknown when darcs fails', async ($, on) => {
+    let exitCode = 1
+    on('fs.stat', statRepo)
+    on('process.run', () => ok('No changes!\n', exitCode))
+
+    expect(await $.vcs.status({ path: '/r', vcs: 'darcs' })).toEqual({
+      changes: [],
+      unpublished: 0,
+    })
+    exitCode = 2
+    expect(
+      (await $.vcs.status({ path: '/r', vcs: 'darcs' })).unknown,
+    ).toContain('darcs failed')
+  })
+
+  test('Bash explains darcs in a darcs repository alone', async ($, on) => {
+    let root: 'dir' | null = 'dir'
+    on('vcs.detect', () => null)
+    on('fs.stat', (_, e) => {
+      if (root && e.path.endsWith('/_darcs')) return stat(root)
+
+      throw new Error('ENOENT')
+    })
+    on('tool.describe', (_, e) => ({ description: e.description }))
+    const describeBash = () =>
+      $.tool.describe({
+        tool: 'Bash',
+        description: 'Runs bash.',
+        provider: { plugin: 'engine', tier: 'core' },
+      })
+
+    const { description } = await describeBash()
+
+    expect(description).toContain('Runs bash.\n\n# Version control with darcs')
+    root = null
+    expect((await describeBash()).description).toBe('Runs bash.')
+  })
+
   test('no paths asked is no files, and no mainline is unknown', async $ => {
     expect(
       await $.vcs.diff({ path: '/r', vcs: 'darcs', base: 'head', paths: [] }),

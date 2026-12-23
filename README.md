@@ -10,12 +10,14 @@ darcs whatsnew                               lines added and removed, binaries
 darcs show contents FILE | diff -U3 - FILE   each file's hunks
 ```
 
-Claude Code is also told the repository is darcs: it drops its git status block
-and its git commit steps there.
+Claude Code is also told the repository is darcs, so it drops its git status
+block and its git commit steps there. The mod puts darcs ones in their place:
+Claude starts a conversation knowing the unrecorded changes, and how to record,
+amend, move and push without a terminal.
 
 ## How it works
 
-The mod answers two Claude Code events:
+The mod answers four Claude Code events:
 
 - `vcs.detect`: a folder inside a darcs repository is a `darcs` working copy.
   Its root is the nearest folder up with a `_darcs`, and its revision the date
@@ -25,6 +27,12 @@ The mod answers two Claude Code events:
   the folder.
 - `vcs.diff`: the changes against the recorded state, from the commands above.
   `darcs diff` is not used: it goes through the user's diff command.
+- `vcs.status`: the same files, from `darcs whatsnew --summary
+  --look-for-adds`, for the status Claude reads as a conversation starts. A move
+  is its old name deleted and its new one added, moved folders included.
+  Unpushed patches are not counted.
+- `tool.describe`: in a darcs repository, the Bash tool's description ends with
+  the darcs commands to use, in `hooks/instructions.ts`.
 
 The panel's "branch" comparison base is not offered: darcs has no mainline
 branch.

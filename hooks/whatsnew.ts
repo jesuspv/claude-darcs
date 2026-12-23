@@ -66,7 +66,8 @@ export function changesOf(summary: string): Change[] {
     if (kind !== undefined && path !== undefined && !path.endsWith('/')) {
       byPath.set(path, {
         path,
-        renamedFrom: kind === 'a' ? null : recordedNameOf(path, moves),
+        // a new file has no recorded name, even in a moved folder
+        renamedFrom: /a/i.test(kind) ? null : recordedNameOf(path, moves),
         kind: kind as Change['kind'],
       })
     }
