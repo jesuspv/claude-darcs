@@ -3,18 +3,30 @@ import type {
   Register,
   VcsChange,
   VcsDiffFile,
+  VcsStatusResult,
 } from 'claude-code'
 
+import {
+  copiesOf,
+  holdingsOf,
+  isolate,
+  linksOf,
+  originOf,
+  release,
+} from './copies'
 import { INSTRUCTIONS } from './instructions'
+import {
+  ENV,
+  kindOf,
+  messageOf,
+  realPathOf,
+  rootOf,
+  TIMEOUT_MS,
+} from './repository'
 import { changesOf, countsOf, DIFF_SCRIPT, hunksOf } from './whatsnew'
-
-const TIMEOUT_MS = 60_000
 
 // darcs show contents processes at once, on a small machine
 const DIFF_JOBS = 4
-
-// diff's own messages in English, whatever the person's locale
-const ENV = { LC_ALL: 'C' }
 
 const STATES = {
   A: 'added',
@@ -23,35 +35,6 @@ const STATES = {
   a: 'untracked',
   move: 'modified',
 } as const
-
-const kindOf = ($: EngineInterface, path: string) =>
-  $.fs.stat(path).then(
-    found => found.kind,
-    () => null,
-  )
-
-/**
- * The darcs repository holding a folder: the nearest one up with `_darcs`,
- * found without starting darcs, as the pane polls this every few seconds.
- */
-async function rootOf($: EngineInterface, path: string): Promise<string | null> {
-  for (let dir = path; ; dir = dir.replace(/\/[^/]*$/, '') || '/') {
-    if ((await kindOf($, `${dir}/_darcs`)) === 'dir') {
-      return dir
-    }
-
-    if (dir === '/') {
-      return null
-    }
-  }
-}
-
-// The same folder spelled through a symlink or not compares equal
-const realPathOf = ($: EngineInterface, path: string) =>
-  $.fs.stat(path, { resolve: true }).then(
-    found => found.realPath ?? path,
-    () => path,
-  )
 
 async function mapLimited<T, R>(
   items: readonly T[],
@@ -72,6 +55,64 @@ async function mapLimited<T, R>(
   )
 
   return out
+}
+
+/**
+ * What a working copy holds. Before one is removed (`isRemoval`), anything not
+ * understood makes it unknown, which keeps it.
+ */
+async function statusOf(
+  $: EngineInterface,
+  root: string,
+  isRemoval: boolean,
+): Promise<VcsStatusResult> {
+  try {
+    const summary = await $.process.run(
+      ['darcs', 'whatsnew', '--summary', '--look-for-adds'],
+      { cwd: root, env: ENV, timeoutMs: TIMEOUT_MS },
+    )
+
+    // exit 1 is "No changes!"
+    if (summary.exitCode > 1) {
+      return { unknown: `darcs failed: ${summary.stderr.trim()}` }
+    }
+
+    if (summary.isStdoutTruncated) {
+      return { unknown: 'too many darcs changes to list' }
+    }
+
+    const changes = changesOf(summary.stdout).flatMap((change): VcsChange[] =>
+      change.renamedFrom === null
+        ? [{ path: change.path, state: STATES[change.kind] }]
+        : [
+            { path: change.renamedFrom, state: 'deleted' },
+            // removed from a folder that moved: under no name now
+            ...(change.kind === 'R'
+              ? []
+              : [{ path: change.path, state: 'added' } as const]),
+          ],
+    )
+
+    if (!isRemoval) {
+      return { changes, unpublished: 0 }
+    }
+
+    // such as a changed preference, or folders alone
+    if (summary.exitCode === 0 && changes.length === 0) {
+      return { unknown: 'darcs has changes other than to files' }
+    }
+
+    const origin = await originOf($, root)
+
+    return origin
+      ? {
+          changes: [...changes, ...(await linksOf($, root))],
+          ...(await holdingsOf($, root, origin)),
+        }
+      : { unknown: `${root} is not a copy this mod made` }
+  } catch (error) {
+    return { unknown: `darcs did not answer: ${messageOf(error)}` }
+  }
 }
 
 export const register: Register = on => {
@@ -102,7 +143,7 @@ export const register: Register = on => {
     return {
       vcs: 'darcs',
       root,
-      mainRoot: root,
+      mainRoot: (await originOf($, root))?.main ?? root,
       revision: inventory ? `${inventory.mtimeMs}-${inventory.size}` : null,
       branch: null,
       defaultBranch: null,
@@ -210,60 +251,45 @@ export const register: Register = on => {
       return { base: 'recorded', files }
     } catch (error) {
       return {
-        unknown: `darcs did not answer: ${error instanceof Error ? error.message : String(error)}`,
+        unknown: `darcs did not answer: ${messageOf(error)}`,
       }
     }
   })
 
-  // the model's list of changes as a conversation starts
-  on('vcs.status', { vcs: 'darcs' }, async ($, e, next) => {
-    // a named copy is one made by vcs.isolate, which this mod does not answer
-    if (e.name !== undefined) {
-      return next(e)
-    }
-
+  // asked as a conversation starts, and of a copy before it is removed
+  on('vcs.status', { vcs: 'darcs' }, async ($, e) => {
     const root = await rootOf($, e.path)
 
     if (root === null) {
       return { unknown: `no darcs repository at ${e.path}` }
     }
 
-    try {
-      const summary = await $.process.run(
-        ['darcs', 'whatsnew', '--summary', '--look-for-adds'],
-        { cwd: root, env: ENV, timeoutMs: TIMEOUT_MS },
-      )
-
-      // exit 1 is "No changes!"
-      if (summary.exitCode > 1) {
-        return { unknown: `darcs failed: ${summary.stderr.trim()}` }
-      }
-
-      if (summary.isStdoutTruncated) {
-        return { unknown: 'too many darcs changes to list' }
-      }
-
-      return {
-        changes: changesOf(summary.stdout).flatMap((change): VcsChange[] =>
-          change.renamedFrom === null
-            ? [{ path: change.path, state: STATES[change.kind] }]
-            : [
-                { path: change.renamedFrom, state: 'deleted' },
-                // removed from a folder that moved: under no name now
-                ...(change.kind === 'R'
-                  ? []
-                  : [{ path: change.path, state: 'added' } as const]),
-              ],
-        ),
-        // shortcut: not counted, as nothing removes this copy; once vcs.isolate
-        // makes copies, count the patches the repository they came from lacks
-        unpublished: 0,
-      }
-    } catch (error) {
-      return {
-        unknown: `darcs did not answer: ${error instanceof Error ? error.message : String(error)}`,
-      }
+    if (e.name !== undefined && (await originOf($, root))?.name !== e.name) {
+      return { unknown: `${root} is not the copy ${e.name}` }
     }
+
+    return statusOf($, root, e.name !== undefined)
+  })
+
+  on('vcs.isolate', async ($, e, next) => {
+    const copy = await $.vcs.detect({ path: e.from })
+
+    return copy?.vcs === 'darcs' ? isolate($, e, copy) : next(e)
+  })
+
+  on('vcs.release', { vcs: 'darcs' }, ($, e) =>
+    release($, e, root => statusOf($, root, true)),
+  )
+
+  on('vcs.list', async ($, e, next) => {
+    const [below, copy] = await Promise.all([
+      next(e),
+      $.vcs.detect({ path: e.path }),
+    ])
+
+    return copy?.vcs === 'darcs'
+      ? [...below, ...(await copiesOf($, copy.mainRoot ?? copy.root))]
+      : below
   })
 
   on('tool.describe', { tool: 'Bash' }, async ($, e, next) => {

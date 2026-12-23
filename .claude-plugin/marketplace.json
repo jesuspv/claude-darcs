@@ -1,6 +1,6 @@
 {
   "name": "claude-darcs",
-  "description": "darcs support for Claude Code: /diff, the starting status and the commands to use in darcs repositories.",
+  "description": "darcs support for Claude Code: /diff, the starting status, the commands to use and isolated agents in darcs repositories.",
   "owner": {
     "name": "Jesús Pardillo"
   },

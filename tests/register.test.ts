@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'claude-code/testing'
+import { describe, expect, test, type TestBody } from 'claude-code/testing'
 
 import { changesOf, countsOf, hunksOf } from '../hooks/whatsnew'
 
@@ -288,6 +288,256 @@ describe('register', () => {
     expect(
       (await $.vcs.status({ path: '/r', vcs: 'darcs' })).unknown,
     ).toContain('darcs failed')
+  })
+
+  // a copy of /r as this mod makes it, in a file system of names alone
+  const COPY = '/h/.local/state/claude-darcs/r/try+one'
+  const MARKER = `${COPY}/_darcs/prefs/claude-copy.json`
+  const ORIGIN = { name: 'try/one', from: '/r', main: '/r', revision: 'abc1' }
+  const HASH = '0123456789012345678901234567890123456789'
+  const NO_PATCHES = 'No recorded local patches to push!\n'
+
+  type World = { files: Map<string, string | null>; ran: string[][] }
+
+  // null is a folder; `answers` stands in for a command by its first words
+  const worldOf = (
+    on: Parameters<TestBody>[1],
+    copied: boolean,
+    answers: Record<string, ReturnType<typeof ok>> = {},
+  ): World => {
+    const files = new Map<string, string | null>([
+      ['/r', null],
+      ['/r/_darcs', null],
+      ['/r/_darcs/prefs/boring', 'mine'],
+    ])
+    const ran: string[][] = []
+    const clone = () => {
+      files.set(COPY, null)
+      files.set(`${COPY}/_darcs`, null)
+    }
+
+    if (copied) {
+      clone()
+      files.set(MARKER, JSON.stringify(ORIGIN))
+    }
+
+    on('vcs.detect', () => null)
+    on('env.get', () => ({ value: '/h' }))
+    on('fs.stat', (_, e) => {
+      const found = files.get(e.path)
+
+      if (found === undefined) throw new Error('ENOENT')
+
+      return stat(found === null ? 'dir' : 'file')
+    })
+    on('fs.read', (_, e) => {
+      const found = files.get(e.path)
+
+      if (typeof found !== 'string') throw new Error('ENOENT')
+
+      return { value: found }
+    })
+    on('fs.write', (_, e) => {
+      files.set(e.path, e.text)
+
+      return { value: undefined }
+    })
+    on('fs.remove', (_, e) => {
+      files.delete(e.path)
+
+      return { value: undefined }
+    })
+    on('fs.copy', (_, e) => {
+      files.set(e.to, files.get(e.from) ?? null)
+
+      return { value: undefined }
+    })
+    on('process.run', (_, e) => {
+      ran.push([...e.argv])
+
+      const line = e.argv.join(' ')
+      const key = Object.keys(answers).find(start => line.startsWith(start))
+
+      if (key !== undefined) return answers[key]!
+      if (line.startsWith('darcs clone')) clone()
+      if (line.startsWith('darcs whatsnew')) return ok('No changes!\n', 1)
+      if (line.startsWith('darcs push')) return ok(NO_PATCHES)
+      if (line.startsWith('darcs rebase')) return ok('No rebase in progress.', 2)
+      if (line.startsWith('darcs show repo')) return ok('  Weak Hash: abc1\n')
+
+      if (e.argv[0] === 'mkdir' && e.argv[1] === '--') {
+        if (files.has(e.argv[2]!)) return ok('', 1)
+
+        files.set(e.argv[2]!, null)
+      }
+
+      if (e.argv[0] === 'rm' || e.argv[0] === 'mv') {
+        const gone = e.argv[0] === 'rm' ? e.argv.at(-1)! : e.argv[2]!
+
+        for (const [path, held] of [...files]) {
+          if (path === gone || path.startsWith(`${gone}/`)) {
+            files.delete(path)
+
+            if (e.argv[0] === 'mv') {
+              files.set(e.argv[3]! + path.slice(gone.length), held)
+            }
+          }
+        }
+      }
+
+      return ok('')
+    })
+
+    return { files, ran }
+  }
+
+  const ASK = { name: 'try/one', from: '/r', for: 'session', base: 'head' } as const
+  const DROP = {
+    path: COPY,
+    name: 'try/one',
+    vcs: 'darcs',
+    isDiscard: false,
+    reason: 'the session ended',
+  }
+
+  test('isolate clones once, with the ignored files, and names the main copy', async ($, on) => {
+    const { files, ran } = worldOf(on, false)
+    const made = await $.vcs.isolate(ASK)
+
+    expect(made).toEqual({ path: COPY, vcs: 'darcs', revision: 'abc1' })
+    expect(files.get(`${COPY}/_darcs/prefs/boring`)).toBe('mine')
+    expect(await $.vcs.isolate(ASK)).toEqual(made)
+    expect(ran.filter(argv => argv[1] === 'clone').length).toBe(1)
+    expect(await $.vcs.detect({ path: COPY })).toMatchObject({
+      root: COPY,
+      mainRoot: '/r',
+    })
+  })
+
+  test('a clone that fails is denied and leaves nothing', async ($, on) => {
+    const { files, ran } = worldOf(on, false, { 'darcs clone': ok('', 2) })
+
+    expect((await $.vcs.isolate(ASK)).deny).toContain('no darcs copy')
+    expect(ran.at(-1)).toEqual(['rm', '-rf', '--', COPY])
+    expect([...files.keys()].some(path => path.startsWith('/h'))).toBe(false)
+  })
+
+  test('a copy another session is making is left alone', async ($, on) => {
+    const { files, ran } = worldOf(on, false)
+    files.set(COPY.replace('try+one', '+lock+try+one'), null)
+
+    expect((await $.vcs.isolate(ASK)).deny).toContain('another session')
+    expect(ran.some(argv => argv[1] === 'clone' || argv[0] === 'rm')).toBe(false)
+  })
+
+  test('a copy of another repository is not handed out', async ($, on) => {
+    const { files } = worldOf(on, true)
+    files.set(MARKER, JSON.stringify({ ...ORIGIN, main: '/other' }))
+
+    expect((await $.vcs.isolate(ASK)).deny).toContain('a copy of /other')
+  })
+
+  test('a removal cut short says what is left', async ($, on) => {
+    const { files } = worldOf(on, true, { 'rm -rf': ok('', 1) })
+    const released = await $.vcs.release(DROP)
+
+    expect(released.isReleased).toBe(true)
+    expect(released.note).toContain('+removed+')
+    expect(files.has(COPY)).toBe(false)
+  })
+
+  test('a copy lists its changes with its original gone', async ($, on) => {
+    worldOf(on, true, {
+      'darcs whatsnew': ok('M ./f.txt +1\n'),
+      'darcs push': ok('', 2),
+    })
+
+    expect(
+      (await $.vcs.status({ path: COPY, vcs: 'darcs' })).changes,
+    ).toEqual([{ path: 'f.txt', state: 'modified' }])
+  })
+
+  test('links count as untracked, but the ignored ones', async ($, on) => {
+    const { files } = worldOf(on, true, {
+      find: ok('./link\n./node_modules/.bin/x\n'),
+    })
+    files.set(`${COPY}/_darcs/prefs/boring`, '# mine\n(^|/)node_modules($|/)\n')
+
+    expect(
+      (await $.vcs.status({ path: COPY, name: 'try/one', vcs: 'darcs' }))
+        .changes,
+    ).toEqual([{ path: 'link', state: 'untracked' }])
+  })
+
+  test('a clean copy is removed', async ($, on) => {
+    const { files } = worldOf(on, true)
+
+    expect(
+      await $.vcs.status({ path: COPY, name: 'try/one', vcs: 'darcs' }),
+    ).toEqual({ changes: [], unpublished: 0, revision: 'abc1' })
+    expect(await $.vcs.release(DROP)).toEqual({ isReleased: true })
+    expect(files.has(COPY)).toBe(false)
+    expect(files.has('/r/_darcs')).toBe(true)
+  })
+
+  const HELD: Record<string, Record<string, ReturnType<typeof ok>>> = {
+    'a changed preference': {
+      'darcs whatsnew': ok("Changing value of test from '' to './s.sh'\n"),
+    },
+    'a new link': { find: ok('./link\n') },
+    'an untracked file': { 'darcs whatsnew': ok('a ./new.txt\n') },
+    'a patch the original lacks': {
+      'darcs push': ok(`patch ${HASH}\nAuthor: a\n  * One\n`),
+    },
+    'a suspended patch': {
+      'darcs rebase': ok(`patch ${HASH}\nAuthor: a\n  * One\n`),
+    },
+    'an original that is gone': { 'darcs push': ok('', 2) },
+    'a push that says something new': { 'darcs push': ok('Hello\n') },
+    'a rebase that fails': { 'darcs rebase': ok('Broken', 2) },
+  }
+
+  for (const [what, answers] of Object.entries(HELD)) {
+    test(`a copy is kept with ${what}, unless discarded`, async ($, on) => {
+      const { files } = worldOf(on, true, answers)
+
+      expect((await $.vcs.release(DROP)).kept).toBeTruthy()
+      expect(files.has(COPY)).toBe(true)
+      expect(await $.vcs.release({ ...DROP, isDiscard: true })).toEqual({
+        isReleased: true,
+      })
+      expect(files.has(COPY)).toBe(false)
+    })
+  }
+
+  test('a repository this mod did not make is never removed', async ($, on) => {
+    const { files, ran } = worldOf(on, true)
+    const all = { ...DROP, isDiscard: true }
+    files.set('/r/_darcs/prefs/claude-copy.json', JSON.stringify(ORIGIN))
+
+    expect((await $.vcs.release({ ...all, path: '/r' })).kept).toBeTruthy()
+    expect((await $.vcs.release({ ...all, name: 'other' })).kept).toBeTruthy()
+    files.delete(MARKER)
+    expect((await $.vcs.release(all)).kept).toBeTruthy()
+    expect(ran.some(argv => argv[0] === 'rm')).toBe(false)
+  })
+
+  test('list gives the copies this mod made', async ($, on) => {
+    worldOf(on, true)
+    on('vcs.list', () => [])
+    on('fs.list', () => ({
+      value: ['try+one', 'stray', '+removed+1+try+one'].map(name => ({
+        name,
+        kind: 'dir' as const,
+        size: 0,
+        mtimeMs: 0,
+        isLink: false,
+      })),
+    }))
+
+    expect(await $.vcs.list({ path: '/r' })).toEqual([
+      { path: COPY, vcs: 'darcs' },
+    ])
   })
 
   test('Bash explains darcs in a darcs repository alone', async ($, on) => {

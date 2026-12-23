@@ -15,9 +15,12 @@ block and its git commit steps there. The mod puts darcs ones in their place:
 Claude starts a conversation knowing the unrecorded changes, and how to record,
 amend, move and push without a terminal.
 
+Agents run with `isolation: "worktree"`, and sessions started with `claude
+--worktree`, get a darcs clone of their own to work in.
+
 ## How it works
 
-The mod answers four Claude Code events:
+The mod answers these Claude Code events:
 
 - `vcs.detect`: a folder inside a darcs repository is a `darcs` working copy.
   Its root is the nearest folder up with a `_darcs`, and its revision the date
@@ -30,12 +33,36 @@ The mod answers four Claude Code events:
 - `vcs.status`: the same files, from `darcs whatsnew --summary
   --look-for-adds`, for the status Claude reads as a conversation starts. A move
   is its old name deleted and its new one added, moved folders included.
-  Unpushed patches are not counted.
+  Before a copy is removed it also counts the patches its original lacks.
+- `vcs.isolate`, `vcs.release`, `vcs.list`: the copies for agents and
+  `--worktree` sessions, described below.
 - `tool.describe`: in a darcs repository, the Bash tool's description ends with
   the darcs commands to use, in `hooks/instructions.ts`.
 
 The panel's "branch" comparison base is not offered: darcs has no mainline
 branch.
+
+## Copies for agents
+
+A copy is a `darcs clone` in `~/.local/state/claude-darcs/<repository>/<name>`; its
+patch files are hard links, so it is quick and small. It starts from the
+recorded patches: unrecorded changes stay behind. The repository's `boring`,
+`binaries`, `author` and `defaultrepo` preferences go with it, but not
+`defaults`, whose hooks are meant for the original. Scripts that start with `#!`
+are made executable, as darcs does not record permissions.
+
+When an agent ends, its copy is removed only if it holds nothing: no unrecorded
+or untracked files or links, no patch the original lacks, none suspended by `darcs
+rebase`. If darcs cannot tell, the copy stays. Files darcs is told to ignore do
+not count, as with git.
+
+To bring the work of a copy back, from the original:
+
+```
+darcs pull ~/.local/state/claude-darcs/<repository>/<name>
+```
+
+Copies that hold work stay until you delete their folder.
 
 ## Installation
 
